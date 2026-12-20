@@ -4100,7 +4100,7 @@ func (c *Conn) bindSocket(ruc *RebindingUDPConn, network string, curPortFate cur
 		m.Set(int64(ruc.group.bound))
 	}()
 
-	if c.closing.Load() {
+	if c.closing.Load() || ruc.closed {
 		return net.ErrClosed
 	}
 
