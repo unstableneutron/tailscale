@@ -8,6 +8,7 @@ package magicsock
 import (
 	"log"
 	"net/netip"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -35,8 +36,9 @@ var (
 	debugReSTUNStopOnIdle = envknob.RegisterBool("TS_DEBUG_RESTUN_STOP_ON_IDLE")
 	// debugAlwaysDERP disables the use of UDP, forcing all peer communication over DERP.
 	debugAlwaysDERP = envknob.RegisterBool("TS_DEBUG_ALWAYS_USE_DERP")
-	// debugConnectedSockets sends and receives direct-path traffic on sockets connected to each peer's address.
-	debugConnectedSockets = envknob.RegisterBool("TS_DEBUG_MAGICSOCK_CONNECTED_SOCKETS")
+	// debugConnectedSocketsOpt controls whether direct-path traffic uses sockets connected to each peer's address.
+	// Defaults to true on darwin (avoids XNU's unconnected-UDP ~11k pps stall) and false elsewhere.
+	debugConnectedSocketsOpt = envknob.RegisterOptBool("TS_DEBUG_MAGICSOCK_CONNECTED_SOCKETS")
 	// debugDERPAddr sets the derp address manually, overriding the DERP map from control.
 	debugUseDERPAddr = envknob.RegisterString("TS_DEBUG_USE_DERP_ADDR")
 	// debugDERPUseHTTP tells clients to connect to DERP via HTTP on port 3340 instead of
@@ -60,9 +62,10 @@ var (
 	//
 	//lint:ignore U1000 used on Linux/Darwin only
 	debugEnablePMTUD = envknob.RegisterOptBool("TS_DEBUG_ENABLE_PMTUD")
-	// debugDontFragment keeps the don't-fragment bit set on the UDP sockets on darwin even with path MTU discovery off. Without DF, macOS gives each IPv4 datagram a random IP ID, which costs the sender and stops a Linux receiver's GRO from merging them.
+	// debugDontFragmentOpt keeps the don't-fragment bit set on the UDP sockets on darwin even with path MTU discovery off.
+	// Defaults to true on darwin so macOS doesn't emit random IPv4 IP IDs that defeat Linux GRO coalescing.
 	//lint:ignore U1000 used on Linux/Darwin only
-	debugDontFragment = envknob.RegisterBool("TS_DEBUG_DONT_FRAGMENT")
+	debugDontFragmentOpt = envknob.RegisterOptBool("TS_DEBUG_DONT_FRAGMENT")
 	// debugPMTUD prints extra debugging about peer MTU path discovery.
 	//
 	//lint:ignore U1000 used on Linux/Darwin only
@@ -82,6 +85,21 @@ var (
 // checked every time at runtime, because tests set this after program
 // startup.
 func inTest() bool { return envknob.Bool("IN_TS_TEST") }
+
+func debugConnectedSockets() bool {
+	if v, ok := debugConnectedSocketsOpt().Get(); ok {
+		return v
+	}
+	return runtime.GOOS == "darwin"
+}
+
+//lint:ignore U1000 used on Linux/Darwin only
+func debugDontFragment() bool {
+	if v, ok := debugDontFragmentOpt().Get(); ok {
+		return v
+	}
+	return runtime.GOOS == "darwin"
+}
 
 // pretendpoints returns TS_DEBUG_PRETENDPOINT as []AddrPort, if set.
 // See https://github.com/tailscale/tailscale/issues/12578 and

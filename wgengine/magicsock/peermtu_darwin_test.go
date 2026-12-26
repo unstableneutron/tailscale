@@ -16,8 +16,16 @@ import (
 // TS_DEBUG_DONT_FRAGMENT keeps the don't-fragment bit on the sockets with path MTU discovery off, through UpdatePMTUD and a rebind, and without it they stay without.
 func TestDontFragmentKnob(t *testing.T) {
 	envknob.SetenvForTest(t, "TS_DEBUG_ENABLE_PMTUD", "false")
-	for _, on := range []bool{false, true} {
-		envknob.SetenvForTest(t, "TS_DEBUG_DONT_FRAGMENT", map[bool]string{false: "", true: "true"}[on])
+	for _, tc := range []struct {
+		val string
+		on  bool
+	}{
+		{"false", false},
+		{"", true},
+		{"true", true},
+	} {
+		on := tc.on
+		envknob.SetenvForTest(t, "TS_DEBUG_DONT_FRAGMENT", tc.val)
 		c := newTestConn(t)
 		check := func(when string) {
 			t.Helper()
