@@ -35,8 +35,9 @@ type Filter struct {
 	// respective address family. Inbound packets that pass the direction-agnostic
 	// pre-checks and are not accepted by [Filter.IngressAllowHooks] must have a destination
 	// within local to be considered by the policy filter.
-	local4 func(netip.Addr) bool
-	local6 func(netip.Addr) bool
+	local4    func(netip.Addr) bool
+	local6    func(netip.Addr) bool
+	localNets *netipx.IPSet // what local4 and local6 test, for KernelRules; or nil
 
 	// logIPs is the set of IPs that are allowed to appear in flow
 	// logs. If a packet is to or from an IP not in logIPs, it will
@@ -247,6 +248,7 @@ func New(matches []Match, capTest CapTestFunc, localNets, logIPs *netipx.IPSet, 
 		srcIPHasCap: capTest,
 	}
 	if localNets != nil {
+		f.localNets = localNets
 		p := localNets.Prefixes()
 		p4, p6 := slicesx.Partition(p, func(p netip.Prefix) bool { return p.Addr().Is4() })
 		f.local4 = ipset.NewContainsIPFunc(views.SliceOf(p4))

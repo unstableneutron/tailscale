@@ -10,10 +10,13 @@ import (
 	"net/netip"
 	"sync/atomic"
 
+	"github.com/gaissmai/bart"
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/net/routemanager"
 	"tailscale.com/net/tstun"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
+	"tailscale.com/wgengine/filter"
 	"tailscale.com/wgengine/magicsock"
 	"tailscale.com/wgengine/wgcfg"
 )
@@ -22,7 +25,7 @@ import (
 // Linux, and only without the ts_omit_tswg build tag.
 type kernelDataplane struct{}
 
-func newKernelDataplane(logger.Logf, string, *atomic.Pointer[func(key.NodePublic) (wgcfg.PeerConfig, bool)]) *kernelDataplane {
+func newKernelDataplane(logger.Logf, string, *atomic.Pointer[func(key.NodePublic) (wgcfg.PeerConfig, bool)], func(error)) *kernelDataplane {
 	return &kernelDataplane{}
 }
 
@@ -32,6 +35,9 @@ func (*kernelDataplane) start(*magicsock.Conn, *tstun.Wrapper) error {
 
 func (*kernelDataplane) Close() error                                            { return nil }
 func (*kernelDataplane) setPrivateKey(key.NodePrivate)                           {}
+func (*kernelDataplane) setFilter(*filter.Filter)                                {}
+func (*kernelDataplane) setLocalAddrs([]netip.Prefix)                            {}
+func (*kernelDataplane) setPeerRoutes(*bart.Table[*routemanager.PeerRoute])      {}
 func (*kernelDataplane) syncPeers()                                              {}
 func (*kernelDataplane) syncPeer(key.NodePublic)                                 {}
 func (*kernelDataplane) setPeerByIPFunc(func(netip.Addr) (key.NodePublic, bool)) {}

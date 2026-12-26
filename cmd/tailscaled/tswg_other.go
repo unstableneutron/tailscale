@@ -18,3 +18,6 @@ func newTSWGDevice(logger.Logf, string) (_ tun.Device, ok bool) {
 
 // removeStaleTSWGDevice does nothing: there are no tswg devices here.
 func removeStaleTSWGDevice(logger.Logf, string) {}
+
+// restartWithoutTSWG is never called, as newTSWGDevice never succeeds.
+func restartWithoutTSWG(logger.Logf, string, error) {}

@@ -600,6 +600,9 @@ func run() (err error) {
 	inUse := tunStillInUse(args.tunname, tunReleaseWait)
 	switch {
 	case !inUse:
+		for _, name := range strings.Split(args.tunname, ",") {
+			removeStaleTSWGDevice(logf, name)
+		}
 		dns.CleanUp(logf, netMon, sys.Bus.Get(), sys.HealthTracker.Get(), args.tunname)
 		router.CleanUp(logf, netMon, args.tunname)
 	case args.cleanUp:
@@ -947,6 +950,12 @@ func tryEngine(logf logger.Logf, sys *tsd.System, name string) (onlyNetstack boo
 		if d, ok := newTSWGDevice(logf, name); ok {
 			dev, devName = d, name
 			conf.KernelWG = true
+			conf.KernelWGFailed = func(err error) { restartWithoutTSWG(logf, name, err) }
+			defer func() {
+				if err != nil {
+					restartWithoutTSWG(logf, name, err)
+				}
+			}()
 		} else {
 			removeStaleTSWGDevice(logf, name)
 			var err error

@@ -290,10 +290,15 @@ type Config struct {
 	// Tun must then be a device from tswg.NewTailscaleDevice, which names
 	// the tswg network device but carries no packets.
 	//
-	// In this mode, packets don't pass through the engine, so its packet
-	// filter, netstack and the MagicDNS (100.100.100.100) interception
-	// don't apply.
+	// In this mode, packets don't pass through the engine, so its netstack
+	// doesn't see them, and nftables enforces its packet filter.
 	KernelWG bool
+
+	// KernelWGFailed is called if the kernel data plane stops working for
+	// good, or can't enforce the packet filter. The engine is of no use from
+	// then on, so it should replace the process with one that doesn't use
+	// KernelWG. It's required with KernelWG.
+	KernelWGFailed func(error)
 }
 
 // NewFakeUserspaceEngine returns a new userspace engine for testing.
@@ -475,7 +480,10 @@ func NewUserspaceEngine(logf logger.Logf, conf Config) (_ Engine, reterr error) 
 		TestOnlyDERPDialer:     conf.TestOnlyDERPDialer,
 	}
 	if conf.KernelWG {
-		e.kdp = newKernelDataplane(logf, tunName, &e.peerConfigFn)
+		if conf.KernelWGFailed == nil {
+			return nil, errors.New("wgengine: Config.KernelWG requires KernelWGFailed")
+		}
+		e.kdp = newKernelDataplane(logf, tunName, &e.peerConfigFn, conf.KernelWGFailed)
 		magicsockOpts.KernelWGRecv = e.kdp.injectFromMagicsock
 	}
 	var err error
@@ -489,7 +497,7 @@ func NewUserspaceEngine(logf logger.Logf, conf Config) (_ Engine, reterr error) 
 			return nil, fmt.Errorf("wgengine: starting kernel data plane: %w", err)
 		}
 		closePool.add(e.kdp)
-		logf("wgengine: using the tswg kernel data plane on %s; the packet filter, netstack and MagicDNS interception are bypassed", tunName)
+		logf("wgengine: using the tswg kernel data plane on %s, with nftables as the packet filter; netstack is bypassed", tunName)
 	}
 	e.magicConn.SetNetworkUp(e.netMon.InterfaceState().AnyInterfaceUp())
 
@@ -884,6 +892,9 @@ func (e *userspaceEngine) Reconfig(cfg *wgcfg.Config, routerCfg *router.Config, 
 	}
 
 	e.isLocalAddr.Store(ipset.NewContainsIPFunc(views.SliceOf(routerCfg.LocalAddrs)))
+	if e.kdp != nil {
+		e.kdp.setLocalAddrs(routerCfg.LocalAddrs)
+	}
 
 	e.wgLock.Lock()
 	defer e.wgLock.Unlock()
@@ -1037,6 +1048,9 @@ func (e *userspaceEngine) GetFilter() *filter.Filter {
 
 func (e *userspaceEngine) SetFilter(filt *filter.Filter) {
 	e.tundev.SetFilter(filt)
+	if e.kdp != nil {
+		e.kdp.setFilter(filt)
+	}
 }
 
 func (e *userspaceEngine) GetJailedFilter() *filter.Filter {
@@ -1049,6 +1063,9 @@ func (e *userspaceEngine) SetJailedFilter(filt *filter.Filter) {
 
 func (e *userspaceEngine) SetPeerRoutes(native4, native6 netip.Addr, routes *bart.Table[*routemanager.PeerRoute]) {
 	e.tundev.SetPeerRoutes(native4, native6, routes)
+	if e.kdp != nil {
+		e.kdp.setPeerRoutes(routes)
+	}
 }
 
 func (e *userspaceEngine) SetStatusCallback(cb StatusCallback) {

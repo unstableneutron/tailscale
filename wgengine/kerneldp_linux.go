@@ -15,15 +15,22 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
+	"github.com/gaissmai/bart"
 	"github.com/tailscale/netlink"
+	"go4.org/netipx"
 	"golang.org/x/sys/unix"
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/net/routemanager"
+	"tailscale.com/net/tsaddr"
 	"tailscale.com/net/tstun"
 	"tailscale.com/tsconst"
+	"tailscale.com/types/ipproto"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
 	"tailscale.com/util/set"
+	"tailscale.com/wgengine/filter"
 	"tailscale.com/wgengine/magicsock"
 	"tailscale.com/wgengine/tswg"
 	"tailscale.com/wgengine/wgcfg"
@@ -78,8 +85,18 @@ type kernelDataplane struct {
 
 	nlMu sync.Mutex // serializes use of nl
 	nl   *tswg.Client
+	// sockErr is why each network's current magicsock socket isn't shared
+	// with the kernel, if it isn't. It's guarded by nlMu.
+	sockErr map[string]error
 
 	events *tswg.EventConn // set by start
+
+	tun *tstun.Wrapper // set by start; for its PeerAPIPort
+
+	// onFatal is called (at most once, on its own goroutine) if the data
+	// plane stops working for good after start returned.
+	onFatal  func(error)
+	failOnce sync.Once
 
 	mu         sync.Mutex
 	privKey    key.NodePrivate                    // desired private key
@@ -90,7 +107,17 @@ type kernelDataplane struct {
 	loopPeer   map[netip.Addr]key.NodePublic      // inverse of loopAddr
 	nextLoop   uint32                             // next index for loopAddr
 
+	filter         *filter.Filter                       // desired packet filter; nil denies all
+	local4, local6 []netip.Prefix                       // this node's Tailscale addresses
+	peerRoutes     *bart.Table[*routemanager.PeerRoute] // for jailed peers; or nil
+	peerAPI        []netip.AddrPort                     // PeerAPI listeners in the last applied ACL
+
+	// replaceAll is whether the kernel's peers may differ from pushed, as
+	// after an error, so that the next full sync must replace them all.
+	replaceAll bool
+
 	// Work for the reconcile loop, which clears these as it takes them.
+	wantACL       bool
 	wantFullSync  bool
 	dirtyPaths    set.Set[key.NodePublic] // peers whose kernel path may have changed
 	dirtyConfigs  set.Set[key.NodePublic] // peers whose config may have changed; see syncPeer
@@ -114,8 +141,23 @@ func (s kernelPeerState) equal(o kernelPeerState) bool {
 // kernelMaxPeersPerMessage bounds the size of each netlink message.
 const kernelMaxPeersPerMessage = 32
 
-func newKernelDataplane(logf logger.Logf, ifname string, peerConfigFn *atomic.Pointer[func(key.NodePublic) (wgcfg.PeerConfig, bool)]) *kernelDataplane {
+const (
+	// kernelHealthInterval is how often the reconcile loop checks that the
+	// device still exists, and retries if it's failing.
+	kernelHealthInterval = 5 * time.Second
+
+	// kernelMaxFailing is how long the reconcile loop can keep failing
+	// before it gives up on the data plane.
+	kernelMaxFailing = 15 * time.Second
+)
+
+// errKernelFilter means that the ACL can't enforce the packet filter.
+var errKernelFilter = errors.New("filter cannot be expressed in kernel ACL")
+
+func newKernelDataplane(logf logger.Logf, ifname string, peerConfigFn *atomic.Pointer[func(key.NodePublic) (wgcfg.PeerConfig, bool)], onFatal func(error)) *kernelDataplane {
 	return &kernelDataplane{
+		onFatal:      onFatal,
+		sockErr:      map[string]error{},
 		logf:         logger.WithPrefix(logf, "tswg: "),
 		ifname:       ifname,
 		peerConfigFn: peerConfigFn,
@@ -126,6 +168,7 @@ func newKernelDataplane(logf logger.Logf, ifname string, peerConfigFn *atomic.Po
 		loopAddr:     map[key.NodePublic]netip.Addr{},
 		loopPeer:     map[netip.Addr]key.NodePublic{},
 		wantFullSync: true,
+		wantACL:      true,
 	}
 }
 
@@ -134,6 +177,11 @@ func newKernelDataplane(logf logger.Logf, ifname string, peerConfigFn *atomic.Po
 // starts the bridge, TSMP and reconcile loops.
 func (k *kernelDataplane) start(ms *magicsock.Conn, tun *tstun.Wrapper) error {
 	k.ms = ms
+	k.tun = tun
+	// Deny everything until there's a policy, from before the device is up.
+	if err := tswg.SyncACL(k.ifname, nil, nil, nil); err != nil {
+		return err
+	}
 	nl, err := tswg.Open()
 	if err != nil {
 		return err
@@ -170,7 +218,11 @@ func (k *kernelDataplane) start(ms *magicsock.Conn, tun *tstun.Wrapper) error {
 	k.bridge = pc.(*net.UDPConn)
 	k.kernelPort.Store(uint32(ms.LocalPort()))
 
-	ms.SetKernelSocketHook(k.setSocket)
+	if err := k.shareSockets(); err != nil {
+		k.bridge.Close()
+		nl.Close()
+		return err
+	}
 
 	link, err := netlink.LinkByName(k.ifname)
 	if err == nil {
@@ -226,7 +278,41 @@ func (k *kernelDataplane) Close() error {
 	k.nlMu.Lock()
 	defer k.nlMu.Unlock()
 	k.nl.Close()
-	return tswg.DeleteLink(k.ifname)
+	// In this order, so that the device never works without its ACL.
+	var notFound netlink.LinkNotFoundError
+	if err := tswg.DeleteLink(k.ifname); err != nil && !errors.As(err, &notFound) {
+		return err
+	}
+	return tswg.RemoveACL()
+}
+
+// fail reports that the data plane stopped working for good, unless it's
+// closing.
+func (k *kernelDataplane) fail(err error) {
+	if k.ctx.Err() != nil {
+		return
+	}
+	k.failOnce.Do(func() {
+		k.logf("kernel data plane failed: %v", err)
+		go k.onFatal(err)
+	})
+}
+
+// shareSockets shares magicsock's current sockets with the kernel.
+func (k *kernelDataplane) shareSockets() error {
+	k.nlMu.Lock()
+	clear(k.sockErr)
+	k.nlMu.Unlock()
+	k.ms.SetKernelSocketHook(k.setSocket)
+	return k.socketError()
+}
+
+// socketError returns why magicsock's current sockets aren't all shared with
+// the kernel, or nil if they are.
+func (k *kernelDataplane) socketError() error {
+	k.nlMu.Lock()
+	defer k.nlMu.Unlock()
+	return errors.Join(k.sockErr["udp4"], k.sockErr["udp6"])
 }
 
 // setSocket is magicsock's kernel socket hook: it shares magicsock's
@@ -244,7 +330,10 @@ func (k *kernelDataplane) setSocket(network string, fd uintptr) error {
 	}
 	k.nlMu.Lock()
 	defer k.nlMu.Unlock()
-	if err := k.nl.ConfigureDevice(k.ifname, cfg); err != nil {
+	err := k.nl.ConfigureDevice(k.ifname, cfg)
+	k.sockErr[network] = err
+	if err != nil {
+		k.kickReconcile() // to retry
 		return err
 	}
 	if network == "udp4" {
@@ -266,6 +355,127 @@ func (k *kernelDataplane) setPriorityMessageFunc(fn func(key.NodePublic) []byte)
 		return
 	}
 	k.priorityMsgFn.Store(&fn)
+}
+
+// setFilter sets the packet filter that the ACL enforces.
+func (k *kernelDataplane) setFilter(f *filter.Filter) {
+	k.mu.Lock()
+	k.filter = f
+	k.wantACL = true
+	k.mu.Unlock()
+	k.kickReconcile()
+}
+
+// setLocalAddrs sets this node's Tailscale addresses, the only ones of this
+// host that the ACL lets peers reach.
+func (k *kernelDataplane) setLocalAddrs(addrs []netip.Prefix) {
+	var local4, local6 []netip.Prefix
+	for _, p := range addrs {
+		if p.Addr().Is4() {
+			local4 = append(local4, p)
+		} else {
+			local6 = append(local6, p)
+		}
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if slices.Equal(k.local4, local4) && slices.Equal(k.local6, local6) {
+		return
+	}
+	k.local4, k.local6 = local4, local6
+	k.wantACL = true
+	k.kickReconcile()
+}
+
+// setPeerRoutes sets the table with peers' jailed attribute, or nil if no peer
+// is jailed; see [tstun.Wrapper.SetPeerRoutes].
+func (k *kernelDataplane) setPeerRoutes(routes *bart.Table[*routemanager.PeerRoute]) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.peerRoutes == routes {
+		return
+	}
+	k.peerRoutes = routes
+	k.wantACL = true
+	k.kickReconcile()
+}
+
+// applyACL installs the ACL for the current filter, addresses, jailed peers and
+// PeerAPI listeners.
+func (k *kernelDataplane) applyACL() error {
+	k.mu.Lock()
+	f, routes, local4, local6 := k.filter, k.peerRoutes, k.local4, k.local6
+	k.mu.Unlock()
+
+	var rules []filter.KernelRule // none until there's a filter
+	if f != nil {
+		var ok bool
+		if rules, ok = f.KernelRules(); !ok {
+			return errKernelFilter
+		}
+	}
+	if routes != nil {
+		rules = withoutJailed(rules, routes)
+	}
+	// As in tstun, all peers may reach PeerAPI, which does its own checks.
+	peerAPI := k.peerAPIAddrs()
+	for _, ap := range peerAPI {
+		rules = append(rules, filter.KernelRule{
+			Srcs:  []netip.Prefix{tsaddr.AllIPv4(), tsaddr.AllIPv6()},
+			Dsts:  []netip.Prefix{netip.PrefixFrom(ap.Addr(), ap.Addr().BitLen())},
+			Proto: ipproto.TCP,
+			Ports: []filter.PortRange{{First: ap.Port(), Last: ap.Port()}},
+		})
+	}
+	if err := tswg.SyncACL(k.ifname, local4, local6, rules); err != nil {
+		return err
+	}
+	k.mu.Lock()
+	k.peerAPI = peerAPI
+	k.mu.Unlock()
+	return nil
+}
+
+// withoutJailed returns rules without the addresses of jailed peers as sources,
+// since those may not start any flows.
+func withoutJailed(rules []filter.KernelRule, routes *bart.Table[*routemanager.PeerRoute]) []filter.KernelRule {
+	var jailed []netip.Prefix
+	for pfx, r := range routes.All() {
+		if r.Jailed {
+			jailed = append(jailed, pfx)
+		}
+	}
+	if len(jailed) == 0 {
+		return rules
+	}
+	for i, r := range rules {
+		var b netipx.IPSetBuilder
+		for _, p := range r.Srcs {
+			b.AddPrefix(p)
+		}
+		for _, p := range jailed {
+			b.RemovePrefix(p)
+		}
+		s, _ := b.IPSet() // only invalid prefixes are errors, and they match nothing
+		rules[i].Srcs = s.Prefixes()
+	}
+	return rules
+}
+
+// peerAPIAddrs returns the addresses of this node's PeerAPI listeners.
+func (k *kernelDataplane) peerAPIAddrs() (ret []netip.AddrPort) {
+	k.mu.Lock()
+	locals := slices.Concat(k.local4, k.local6)
+	k.mu.Unlock()
+	for _, p := range locals {
+		// LocalBackend sets PeerAPIPort before there are any addresses.
+		if fn := k.tun.PeerAPIPort; fn != nil {
+			if port, ok := fn(p.Addr()); ok && port != 0 {
+				ret = append(ret, netip.AddrPortFrom(p.Addr(), port))
+			}
+		}
+	}
+	return ret
 }
 
 // setPrivateKey sets the device's private key.
@@ -426,7 +636,7 @@ func (k *kernelDataplane) readBridge() {
 		n, oobn, _, from, err := k.bridge.ReadMsgUDPAddrPort(buf, oob)
 		if err != nil {
 			if k.ctx.Err() == nil {
-				k.logf("reading loopback bridge: %v", err)
+				k.fail(fmt.Errorf("reading loopback bridge: %w", err))
 			}
 			return
 		}
@@ -467,35 +677,96 @@ func pktinfoDst(oob []byte) (netip.Addr, bool) {
 
 func (k *kernelDataplane) reconcileLoop() {
 	defer close(k.done)
+	health := time.NewTicker(kernelHealthInterval)
+	defer health.Stop()
+	var failingSince time.Time // or zero if the last reconcile worked
 	for {
 		select {
 		case <-k.ctx.Done():
 			return
 		case <-k.kick:
+		case <-health.C:
+			if err := k.checkHealth(); err != nil {
+				k.fail(err)
+				return
+			}
 		}
+		err := k.reconcile()
+		if err == nil {
+			failingSince = time.Time{}
+			continue
+		}
+		k.logf("reconciling: %v", err)
+		if failingSince.IsZero() {
+			failingSince = time.Now()
+		}
+		if errors.Is(err, errKernelFilter) || errors.Is(err, unix.ENODEV) || time.Since(failingSince) >= kernelMaxFailing {
+			k.fail(err)
+			return
+		}
+		// Retry at the next health check, or when kicked. The kernel may
+		// now differ from what we think we pushed.
 		k.mu.Lock()
-		full := k.wantFullSync
-		dirty, clears, configs := k.dirtyPaths, k.pendingClears, k.dirtyConfigs
-		k.wantFullSync, k.dirtyPaths, k.pendingClears, k.dirtyConfigs = false, nil, nil, nil
+		k.wantACL, k.wantFullSync, k.replaceAll = true, true, true
 		k.mu.Unlock()
+	}
+}
 
-		if full {
-			if err := k.fullSync(); err != nil {
-				k.logf("syncing peers: %v", err)
-			}
-			dirty, configs = nil, nil // a full sync also updates every peer
-		}
-		if len(configs) > 0 {
-			if err := k.syncPeerSet(configs); err != nil {
-				k.logf("syncing peers: %v", err)
-			}
-		}
-		if len(dirty) > 0 || len(clears) > 0 {
-			if err := k.updatePeers(dirty, clears); err != nil {
-				k.logf("updating peers: %v", err)
-			}
+// checkHealth returns an error if the device is gone. It also makes the next
+// reconcile update the ACL if PeerAPI's listeners changed, as nothing tells us
+// when they do.
+func (k *kernelDataplane) checkHealth() error {
+	link, err := netlink.LinkByName(k.ifname)
+	if err != nil {
+		return fmt.Errorf("checking %s: %w", k.ifname, err)
+	}
+	if link.Type() != tswg.LinkType {
+		return fmt.Errorf("%s is now a %q device, not %q", k.ifname, link.Type(), tswg.LinkType)
+	}
+	peerAPI := k.peerAPIAddrs()
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if !slices.Equal(peerAPI, k.peerAPI) {
+		k.wantACL = true
+	}
+	return nil
+}
+
+// reconcile does the reconcile loop's pending work.
+func (k *kernelDataplane) reconcile() error {
+	k.mu.Lock()
+	acl, full := k.wantACL, k.wantFullSync
+	dirty, clears, configs := k.dirtyPaths, k.pendingClears, k.dirtyConfigs
+	k.wantACL, k.wantFullSync, k.dirtyPaths, k.pendingClears, k.dirtyConfigs = false, false, nil, nil, nil
+	k.mu.Unlock()
+
+	if acl {
+		if err := k.applyACL(); err != nil {
+			return err
 		}
 	}
+	if k.socketError() != nil {
+		if err := k.shareSockets(); err != nil {
+			return err
+		}
+	}
+	if full {
+		if err := k.fullSync(); err != nil {
+			return fmt.Errorf("syncing peers: %w", err)
+		}
+		dirty, configs = nil, nil // a full sync also updates every peer
+	}
+	if len(configs) > 0 {
+		if err := k.syncPeerSet(configs); err != nil {
+			return fmt.Errorf("syncing peers: %w", err)
+		}
+	}
+	if len(dirty) > 0 || len(clears) > 0 {
+		if err := k.updatePeers(dirty, clears); err != nil {
+			return fmt.Errorf("updating peers: %w", err)
+		}
+	}
+	return nil
 }
 
 // fullSync pushes the desired private key and peers to the kernel.
@@ -524,6 +795,12 @@ func (k *kernelDataplane) fullSync() error {
 
 	k.mu.Lock()
 	var cfg tswg.Config
+	if k.replaceAll {
+		cfg.ReplacePeers = true
+		k.pushedPriv = key.NodePrivate{}
+		k.pushed = map[key.NodePublic]kernelPeerState{}
+		k.ipOwner = map[netip.Addr]key.NodePublic{}
+	}
 	// Remember the key we push, not k.privKey after: setPrivateKey can
 	// change it while we push, and then it would look pushed when it isn't.
 	pushPriv := k.privKey
@@ -574,7 +851,7 @@ func (k *kernelDataplane) fullSync() error {
 	}
 	k.mu.Unlock()
 
-	if cfg.PrivateKey == nil && len(peers) == 0 {
+	if cfg.PrivateKey == nil && len(peers) == 0 && !cfg.ReplacePeers {
 		return nil
 	}
 	// Push the changes, in chunks.
@@ -585,9 +862,10 @@ func (k *kernelDataplane) fullSync() error {
 		if err := k.configure(cfg); err != nil {
 			return err
 		}
-		cfg.PrivateKey = nil
+		cfg.PrivateKey, cfg.ReplacePeers = nil, false
 	}
 	k.mu.Lock()
+	k.replaceAll = false
 	k.pushedPriv = pushPriv
 	k.pushed = map[key.NodePublic]kernelPeerState{}
 	k.ipOwner = map[netip.Addr]key.NodePublic{}
@@ -731,11 +1009,6 @@ func (k *kernelDataplane) syncPeerSet(pks set.Set[key.NodePublic]) error {
 	for len(peers) > 0 {
 		n := min(len(peers), kernelMaxPeersPerMessage)
 		if err := k.configure(tswg.Config{Peers: peers[:n]}); err != nil {
-			// The kernel may now differ from k.pushed; the next full
-			// sync puts it right.
-			k.mu.Lock()
-			k.wantFullSync = true
-			k.mu.Unlock()
 			return err
 		}
 		peers = peers[n:]
@@ -839,7 +1112,7 @@ func (k *kernelDataplane) readEvents() {
 				k.logf("kernel peer events overrun; some were lost")
 				continue
 			}
-			k.logf("reading kernel peer events: %v", err)
+			k.fail(fmt.Errorf("reading kernel peer events: %w", err))
 			return
 		}
 		for _, ev := range evs {
